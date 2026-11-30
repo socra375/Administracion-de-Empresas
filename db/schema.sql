@@ -221,6 +221,109 @@ grant execute on function private.is_business_admin(uuid) to authenticated;
 grant execute on function private.has_business_access(uuid) to authenticated;
 
 -- ---------------------------------------------------------------------------------------
+-- Prueba de acceso (7 días por defecto)
+--
+-- Cada cuenta nueva tiene un periodo de prueba que cuenta desde su fecha de alta (neon_auth."user".
+-- "createdAt", que el usuario no puede cambiar). Pasado el plazo el negocio queda de SOLO LECTURA: se
+-- siguen pudiendo leer (y exportar) los datos, pero ninguna escritura entra (lo exigen las políticas
+-- de abajo, no la interfaz).
+--   * El plazo (días) vive en private.app_settings y solo lo cambian las cuentas autorizadas
+--     mediante set_trial_days().
+--   * Las cuentas de private.access_admins no caducan. Solo cuentan con el correo VERIFICADO: así nadie
+--     puede darse de alta con uno de esos correos y obtener acceso ilimitado.
+--   * El plazo es del NEGOCIO (su dueño; business.id = id del dueño): los empleados de un negocio
+--     trabajan mientras el dueño tenga acceso.
+-- Ninguna de las dos tablas es accesible desde la API de datos (RLS activado, sin políticas ni permisos).
+-- ---------------------------------------------------------------------------------------
+create table if not exists private.access_admins (email text primary key check (email = lower(email)));
+create table if not exists private.app_settings (key text primary key, value jsonb not null);
+alter table private.access_admins enable row level security;
+alter table private.app_settings enable row level security;
+revoke all on private.access_admins, private.app_settings from public, anonymous, authenticated;
+insert into private.access_admins (email) values ('marcosjimenezpolanco323@gmail.com'), ('ainovasystem3@gmail.com')
+  on conflict do nothing;
+insert into private.app_settings (key, value) values ('trial_days', '7'::jsonb) on conflict do nothing;
+
+create or replace function private.is_access_admin(p_user uuid) returns boolean
+language sql stable security definer set search_path = ''
+as $$
+  select exists (
+    select 1 from neon_auth."user" u
+    join private.access_admins a on a.email = lower(u.email)
+    where u.id = p_user and u."emailVerified" is true and coalesce(u.banned, false) is false
+  );
+$$;
+
+create or replace function private.trial_days() returns integer
+language sql stable security definer set search_path = ''
+as $$
+  select coalesce((select (value #>> '{}')::integer from private.app_settings where key = 'trial_days'), 7);
+$$;
+
+create or replace function private.business_active(p_business uuid) returns boolean
+language sql stable security definer set search_path = ''
+as $$
+  select private.is_access_admin(p_business)
+      or exists (select 1 from neon_auth."user" u
+                 where u.id = p_business and now() < u."createdAt" + make_interval(days => private.trial_days()));
+$$;
+
+revoke all on function private.is_access_admin(uuid), private.trial_days(), private.business_active(uuid) from public;
+grant execute on function private.business_active(uuid) to authenticated;
+
+-- Estado de acceso del negocio del usuario (o de uno al que pertenece). La interfaz lo usa para el
+-- cronómetro y para mostrar la pantalla de «acceso terminado». La hora es la del servidor.
+create or replace function public.access_status(p_business_id uuid default null) returns jsonb
+language plpgsql stable security definer set search_path = ''
+as $$
+declare
+  v_uid uuid := private.current_user_id();
+  v_b uuid;
+  v_days integer := private.trial_days();
+  v_created timestamptz;
+  v_owner_free boolean;
+  v_exp timestamptz;
+begin
+  if v_uid is null then return null; end if;
+  v_b := coalesce(p_business_id, v_uid);
+  if v_b <> v_uid and not private.has_business_access(v_b) then v_b := v_uid; end if;
+  select "createdAt" into v_created from neon_auth."user" where id = v_b;
+  v_owner_free := private.is_access_admin(v_b);
+  v_exp := v_created + make_interval(days => v_days);
+  return jsonb_build_object(
+    'privileged', private.is_access_admin(v_uid),
+    'unlimited', v_owner_free,
+    'trial_days', v_days,
+    'started_at', v_created,
+    'expires_at', case when v_owner_free then null else v_exp end,
+    'active', v_owner_free or now() < v_exp,
+    'server_now', now(),
+    'is_owner', v_b = v_uid
+  );
+end;
+$$;
+
+-- Cambia la duración (días) del periodo de prueba de TODAS las cuentas. Solo cuentas autorizadas.
+create or replace function public.set_trial_days(p_days integer) returns jsonb
+language plpgsql security definer set search_path = ''
+as $$
+begin
+  if not private.is_access_admin(private.current_user_id()) then
+    raise exception 'Solo las cuentas autorizadas pueden cambiar la duración de la prueba.';
+  end if;
+  if p_days is null or p_days < 1 or p_days > 3650 then
+    raise exception 'La duración debe estar entre 1 y 3650 días.';
+  end if;
+  insert into private.app_settings (key, value) values ('trial_days', to_jsonb(p_days))
+    on conflict (key) do update set value = excluded.value;
+  return public.access_status(null);
+end;
+$$;
+
+revoke all on function public.access_status(uuid), public.set_trial_days(integer) from public, anonymous;
+grant execute on function public.access_status(uuid), public.set_trial_days(integer) to authenticated;
+
+-- ---------------------------------------------------------------------------------------
 -- Row Level Security
 -- ---------------------------------------------------------------------------------------
 alter table public.businesses enable row level security;
@@ -239,12 +342,12 @@ alter table public.activity_log enable row level security;
 create policy businesses_select on public.businesses for select to authenticated
   using ((select private.has_business_access(id)));
 create policy businesses_insert on public.businesses for insert to authenticated
-  with check (id = (select private.current_user_id()));
+  with check (id = (select private.current_user_id()) and (select private.business_active(id)));
 create policy businesses_update on public.businesses for update to authenticated
-  using ((select private.is_business_admin(id)))
-  with check ((select private.is_business_admin(id)));
+  using ((select private.is_business_admin(id)) and (select private.business_active(id)))
+  with check ((select private.is_business_admin(id)) and (select private.business_active(id)));
 create policy businesses_delete on public.businesses for delete to authenticated
-  using ((select private.is_business_admin(id)));
+  using ((select private.is_business_admin(id)) and (select private.business_active(id)));
 
 -- Miembros: se ven entre sí; solo un admin los crea, cambia o quita. Un empleado entra
 -- únicamente por redeem_invite_code, nunca insertándose a sí mismo: de lo contrario
@@ -252,85 +355,85 @@ create policy businesses_delete on public.businesses for delete to authenticated
 create policy members_select on public.business_members for select to authenticated
   using ((select private.has_business_access(business_id)));
 create policy members_insert on public.business_members for insert to authenticated
-  with check ((select private.is_business_admin(business_id)));
+  with check ((select private.is_business_admin(business_id)) and (select private.business_active(business_id)));
 create policy members_update on public.business_members for update to authenticated
-  using ((select private.is_business_admin(business_id)))
-  with check ((select private.is_business_admin(business_id)));
+  using ((select private.is_business_admin(business_id)) and (select private.business_active(business_id)))
+  with check ((select private.is_business_admin(business_id)) and (select private.business_active(business_id)));
 create policy members_delete on public.business_members for delete to authenticated
-  using ((select private.is_business_admin(business_id)));
+  using ((select private.is_business_admin(business_id)) and (select private.business_active(business_id)));
 
 -- Invitaciones: solo el admin.
 create policy invites_admin on public.employee_invites for all to authenticated
-  using ((select private.is_business_admin(business_id)))
-  with check ((select private.is_business_admin(business_id)));
+  using ((select private.is_business_admin(business_id)) and (select private.business_active(business_id)))
+  with check ((select private.is_business_admin(business_id)) and (select private.business_active(business_id)));
 
 -- Datos de trabajo: cualquier miembro del negocio los lee, crea y corrige; BORRARLOS es solo del
 -- administrador (un empleado no debe poder borrar clientes, productos, facturas ni ventas).
 create policy products_select on public.products for select to authenticated
   using ((select private.has_business_access(business_id)));
 create policy products_insert on public.products for insert to authenticated
-  with check ((select private.has_business_access(business_id)));
+  with check ((select private.has_business_access(business_id)) and (select private.business_active(business_id)));
 create policy products_update on public.products for update to authenticated
-  using ((select private.has_business_access(business_id)))
-  with check ((select private.has_business_access(business_id)));
+  using ((select private.has_business_access(business_id)) and (select private.business_active(business_id)))
+  with check ((select private.has_business_access(business_id)) and (select private.business_active(business_id)));
 create policy products_delete on public.products for delete to authenticated
-  using ((select private.is_business_admin(business_id)));
+  using ((select private.is_business_admin(business_id)) and (select private.business_active(business_id)));
 create policy customers_select on public.customers for select to authenticated
   using ((select private.has_business_access(business_id)));
 create policy customers_insert on public.customers for insert to authenticated
-  with check ((select private.has_business_access(business_id)));
+  with check ((select private.has_business_access(business_id)) and (select private.business_active(business_id)));
 create policy customers_update on public.customers for update to authenticated
-  using ((select private.has_business_access(business_id)))
-  with check ((select private.has_business_access(business_id)));
+  using ((select private.has_business_access(business_id)) and (select private.business_active(business_id)))
+  with check ((select private.has_business_access(business_id)) and (select private.business_active(business_id)));
 create policy customers_delete on public.customers for delete to authenticated
-  using ((select private.is_business_admin(business_id)));
+  using ((select private.is_business_admin(business_id)) and (select private.business_active(business_id)));
 create policy sales_select on public.sales for select to authenticated
   using ((select private.has_business_access(business_id)));
 create policy sales_insert on public.sales for insert to authenticated
-  with check ((select private.has_business_access(business_id)));
+  with check ((select private.has_business_access(business_id)) and (select private.business_active(business_id)));
 create policy sales_update on public.sales for update to authenticated
-  using ((select private.has_business_access(business_id)))
-  with check ((select private.has_business_access(business_id)));
+  using ((select private.has_business_access(business_id)) and (select private.business_active(business_id)))
+  with check ((select private.has_business_access(business_id)) and (select private.business_active(business_id)));
 create policy sales_delete on public.sales for delete to authenticated
-  using ((select private.is_business_admin(business_id)));
+  using ((select private.is_business_admin(business_id)) and (select private.business_active(business_id)));
 create policy credits_select on public.customer_credits for select to authenticated
   using ((select private.has_business_access(business_id)));
 create policy credits_insert on public.customer_credits for insert to authenticated
-  with check ((select private.has_business_access(business_id)));
+  with check ((select private.has_business_access(business_id)) and (select private.business_active(business_id)));
 create policy credits_update on public.customer_credits for update to authenticated
-  using ((select private.has_business_access(business_id)))
-  with check ((select private.has_business_access(business_id)));
+  using ((select private.has_business_access(business_id)) and (select private.business_active(business_id)))
+  with check ((select private.has_business_access(business_id)) and (select private.business_active(business_id)));
 create policy credits_delete on public.customer_credits for delete to authenticated
-  using ((select private.is_business_admin(business_id)));
+  using ((select private.is_business_admin(business_id)) and (select private.business_active(business_id)));
 create policy invoices_select on public.invoices for select to authenticated
   using ((select private.has_business_access(business_id)));
 create policy invoices_insert on public.invoices for insert to authenticated
-  with check ((select private.has_business_access(business_id)));
+  with check ((select private.has_business_access(business_id)) and (select private.business_active(business_id)));
 create policy invoices_update on public.invoices for update to authenticated
-  using ((select private.has_business_access(business_id)))
-  with check ((select private.has_business_access(business_id)));
+  using ((select private.has_business_access(business_id)) and (select private.business_active(business_id)))
+  with check ((select private.has_business_access(business_id)) and (select private.business_active(business_id)));
 create policy invoices_delete on public.invoices for delete to authenticated
-  using ((select private.is_business_admin(business_id)));
+  using ((select private.is_business_admin(business_id)) and (select private.business_active(business_id)));
 create policy movements_select on public.inventory_movements for select to authenticated
   using ((select private.has_business_access(business_id)));
 create policy movements_insert on public.inventory_movements for insert to authenticated
-  with check ((select private.has_business_access(business_id)));
+  with check ((select private.has_business_access(business_id)) and (select private.business_active(business_id)));
 create policy movements_update on public.inventory_movements for update to authenticated
-  using ((select private.has_business_access(business_id)))
-  with check ((select private.has_business_access(business_id)));
+  using ((select private.has_business_access(business_id)) and (select private.business_active(business_id)))
+  with check ((select private.has_business_access(business_id)) and (select private.business_active(business_id)));
 create policy movements_delete on public.inventory_movements for delete to authenticated
-  using ((select private.is_business_admin(business_id)));
+  using ((select private.is_business_admin(business_id)) and (select private.business_active(business_id)));
 
 -- Registro de actividad: los miembros lo leen y añaden; corregirlo o borrarlo es del admin.
 create policy activity_select on public.activity_log for select to authenticated
   using ((select private.has_business_access(business_id)));
 create policy activity_insert on public.activity_log for insert to authenticated
-  with check ((select private.has_business_access(business_id)));
+  with check ((select private.has_business_access(business_id)) and (select private.business_active(business_id)));
 create policy activity_update on public.activity_log for update to authenticated
-  using ((select private.is_business_admin(business_id)))
-  with check ((select private.is_business_admin(business_id)));
+  using ((select private.is_business_admin(business_id)) and (select private.business_active(business_id)))
+  with check ((select private.is_business_admin(business_id)) and (select private.business_active(business_id)));
 create policy activity_delete on public.activity_log for delete to authenticated
-  using ((select private.is_business_admin(business_id)));
+  using ((select private.is_business_admin(business_id)) and (select private.business_active(business_id)));
 
 -- ---------------------------------------------------------------------------------------
 -- Operaciones atómicas

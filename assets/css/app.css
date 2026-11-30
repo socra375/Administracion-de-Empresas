@@ -394,3 +394,31 @@ body:not(.has-custom-bg) .topbar { background: var(--bg); }
 @media (max-width: 420px) {
   .form-grid { grid-template-columns: 1fr; }
 }
+
+/* =====================================================================
+   Acceso de prueba: cronómetro, aviso previo y pantalla de «acceso terminado»
+   ===================================================================== */
+.trial-banner { display: flex; align-items: center; gap: 10px; margin: 0 0 16px; padding: 10px 14px; border-radius: var(--r-md); background: var(--warn-soft); color: var(--warn-ink); border: 1px solid color-mix(in srgb, var(--warn) 35%, transparent); font-weight: 600; font-size: 14px; }
+.trial-banner .i { flex: none; }
+.trial-banner > span { flex: 1; min-width: 0; }
+.trial-banner.is-danger { background: var(--danger-soft); color: var(--danger-ink); border-color: color-mix(in srgb, var(--danger) 35%, transparent); }
+.trial-clock { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; margin: 6px 0 14px; }
+.trial-clock > div { padding: 14px 6px; text-align: center; border-radius: var(--r-md); background: var(--surface-2); border: 1px solid var(--border); }
+.trial-clock b { display: block; font-size: clamp(22px, 7vw, 34px); line-height: 1.1; font-variant-numeric: tabular-nums; }
+.trial-clock small { color: var(--text-3); font-size: 12px; }
+.trial-clock.is-warn b { color: var(--warn-ink); }
+.trial-clock.is-danger b { color: var(--danger-ink); }
+.access-unlimited { display: flex; flex-direction: column; align-items: flex-start; gap: 8px; }
+.inline-form { display: flex; align-items: flex-end; gap: 12px; flex-wrap: wrap; }
+.inline-form .field { flex: 0 1 180px; margin: 0; }
+.export-actions { display: flex; flex-wrap: wrap; justify-content: center; gap: 10px; }
+#settings-page-access .export-actions { justify-content: flex-start; }
+.access-locked { position: fixed; inset: 0; z-index: 400; display: grid; place-items: center; overflow-y: auto; padding: 24px 16px; background: var(--bg); }
+.al-card { width: min(520px, 100%); display: flex; flex-direction: column; align-items: center; gap: 14px; text-align: center; padding: 32px 24px; border-radius: var(--r-lg); background: var(--surface); border: 1px solid var(--border); box-shadow: var(--shadow-lg); }
+.al-ico { display: grid; place-items: center; width: 56px; height: 56px; border-radius: 50%; background: var(--warn-soft); color: var(--warn-ink); }
+.al-ico .i { width: 28px; height: 28px; }
+.al-card h1 { font-size: clamp(22px, 6vw, 28px); line-height: 1.2; }
+.al-text, .al-sub { color: var(--text-2); }
+.al-export { width: 100%; display: flex; flex-direction: column; align-items: center; gap: 10px; padding-top: 6px; }
+.al-contact { font-size: 13.5px; color: var(--text-3); }
+.al-contact a { color: var(--primary); text-decoration: underline; }
