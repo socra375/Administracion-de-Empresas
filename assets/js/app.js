@@ -16,6 +16,7 @@ import {
   toast, openModal, closeModal, closeAllModals, confirmDialog,
   emptyState, skeletonRows, withBusy, chartPalette
 } from './ui.js';
+import { buildExportSheets, buildXlsx, buildZip, toCsv, downloadBlob, XLSX_MIME } from './export.js';
 import { createDemoBackend, DEMO_BUSINESS_ID, DEMO_USER_ID, DEMO_EMAIL } from './demo.js';
 import { createTour, showWelcome, showComplete, tourState } from './tour.js';
 import {
@@ -514,6 +515,7 @@ let lastSettingsPage = 'settings-page-account';
 
 function enterSettings() {
   document.querySelectorAll('#sec-settings .nav-admin-only').forEach(el => el.classList.toggle('hidden', !isAdmin()));
+  document.querySelector('.settings-list-item[data-subpage="settings-page-access"]')?.classList.toggle('hidden', demoMode || !isAdmin());
   if (isAdmin()) loadSettingsIntoForm();
   syncAccountSubpage();
   if (desktopSettings()) openSettingsSubpage(lastSettingsPage);
@@ -532,6 +534,7 @@ function openSettingsSubpage(id) {
   if (id === 'tab-cfg-activity') loadActivityLog();
   if (id === 'settings-page-customization') syncCustomizationSubpage();
   if (id === 'settings-page-account') syncAccountSubpage();
+  if (id === 'settings-page-access') { renderAccess(); fetchAccessStatus().then(renderAccess); }
 }
 function closeSettingsSubpage() {
   $('settings-layout').classList.remove('show-page');
@@ -825,7 +828,7 @@ neon.auth.onAuthStateChange(async (event, session) => {
     // Antes del corte de abajo: la marca debe ponerse en cada evento con sesión, no solo
     // la primera vez que se montan los módulos.
     try { localStorage.setItem(VISITED_KEY, '1'); } catch (e) { /* ignorar */ }
-    if (modulesInitialized) return;
+    if (modulesInitialized || accessLocked) return;
 
     // Primero: que la base reconozca esta sesión (si no, cualquier lectura devolvería «nada»).
     if (!(await checkDatabaseIdentity(userId))) return;
@@ -882,6 +885,10 @@ neon.auth.onAuthStateChange(async (event, session) => {
       }
     }
 
+    // ¿Sigue vigente el acceso de este negocio? Si no, solo lectura + exportación (ni se crea ni se arranca nada).
+    const access = await fetchAccessStatus();
+    if (access && access.active === false) { await enterLockedState(); return; }
+
     // Cargar Ajustes y Datos de Negocio
     let { data: bData, error: bLoadErr } = await neon.from('businesses').select('*').eq('id', currentBusinessId).maybeSingle();
     if (bLoadErr) {
@@ -907,6 +914,7 @@ neon.auth.onAuthStateChange(async (event, session) => {
     setTimeout(async () => {
       $('auth-screen').classList.add('hidden');
       $('auth-screen').classList.remove('auth-exit');
+      startAccessClock();
 
       // FLUJO ONBOARDING & ROLES
       if (currentUserRole === 'admin' && (!currentBusinessData || !currentBusinessData.onboarding_completed)) {
@@ -921,6 +929,9 @@ neon.auth.onAuthStateChange(async (event, session) => {
 
   } else {
     clearJwtCache();
+    accessState = null; accessLocked = false; stopAccessClock();
+    $('access-locked').classList.add('hidden');
+    $('trial-banner').classList.add('hidden');
     // Sin sesión: se borra la marca para que la presentación vuelva a aparecer al
     // entrar por la raíz del sitio.
     try { localStorage.removeItem(VISITED_KEY); } catch (e) { /* ignorar */ }
@@ -3332,6 +3343,174 @@ $('form-cfg-prefs').addEventListener('submit', async (e) => {
     toast.ok('Preferencias guardadas.');
   });
 });
+
+// -------------------------------------------------------------
+// ACCESO DE PRUEBA: cronómetro, aviso previo, pantalla de «acceso terminado» y exportación
+// Lo que manda es la base de datos (las políticas dejan el negocio en solo lectura al vencer el plazo);
+// esto solo lo muestra. Si el estado no se puede leer, NO se bloquea: un fallo de red no echa a nadie.
+// -------------------------------------------------------------
+let accessState = null;     // última respuesta de access_status() + desfase con el reloj del servidor
+let accessLocked = false;
+let accessClock = null;
+let accessLastCheck = 0;
+
+async function fetchAccessStatus() {
+  if (demoMode) return null;
+  try {
+    const { data, error } = await neon.rpc('access_status', { p_business_id: currentBusinessId });
+    if (error || !data || typeof data.active !== 'boolean') return accessState;
+    accessState = { ...data, offset: Date.parse(data.server_now) - Date.now() };
+    return accessState;
+  } catch (e) {
+    console.error('access_status:', e);
+    return accessState;
+  }
+}
+const accessNow = () => Date.now() + (accessState?.offset || 0);
+const accessRemainingMs = () => (accessState?.expires_at ? Date.parse(accessState.expires_at) - accessNow() : Infinity);
+const pad2 = (n) => String(n).padStart(2, '0');
+function splitRemaining(ms) {
+  const t = Math.max(0, Math.floor(ms / 1000));
+  return { d: Math.floor(t / 86400), h: Math.floor((t % 86400) / 3600), m: Math.floor((t % 3600) / 60), s: t % 60 };
+}
+function longDate(iso, withTime) {
+  return new Date(iso).toLocaleString('es', withTime
+    ? { day: 'numeric', month: 'long', year: 'numeric', hour: '2-digit', minute: '2-digit' }
+    : { day: 'numeric', month: 'long', year: 'numeric' });
+}
+
+function renderAccess() {
+  const st = accessState;
+  if (!st) return;
+  const unlimited = st.unlimited === true;
+  $('access-unlimited').classList.toggle('hidden', !unlimited);
+  $('access-trial').classList.toggle('hidden', unlimited);
+  $('access-admin').classList.toggle('hidden', !st.privileged);
+  if (st.privileged && document.activeElement !== $('trial-days-input')) $('trial-days-input').value = st.trial_days;
+  const banner = $('trial-banner');
+  if (unlimited) {
+    $('access-sub').textContent = 'Cuenta sin límite de tiempo.';
+    banner.classList.add('hidden');
+    return;
+  }
+  const left = accessRemainingMs();
+  const t = splitRemaining(left);
+  $('tc-d').textContent = t.d; $('tc-h').textContent = pad2(t.h); $('tc-m').textContent = pad2(t.m); $('tc-s').textContent = pad2(t.s);
+  const start = Date.parse(st.started_at), end = Date.parse(st.expires_at);
+  const done = end > start ? Math.min(1, Math.max(0, (accessNow() - start) / (end - start))) : 1;
+  $('trial-progress').firstElementChild.style.width = (done * 100).toFixed(1) + '%';
+  const level = left <= 86400000 ? 'danger' : left <= 2 * 86400000 ? 'warn' : '';
+  $('trial-progress').classList.toggle('danger', level === 'danger');
+  $('trial-progress').classList.toggle('warn', level === 'warn');
+  $('trial-clock').classList.toggle('is-danger', level === 'danger');
+  $('trial-clock').classList.toggle('is-warn', level === 'warn');
+  $('access-sub').textContent = `Prueba de ${st.trial_days} ${st.trial_days === 1 ? 'día' : 'días'}, desde que se creó la cuenta.`;
+  $('trial-until').textContent = `El acceso termina el ${longDate(st.expires_at, true)}. Después solo podrás ver y exportar tus datos.`;
+  // aviso previo: en los últimos 2 días
+  if (left > 0 && left <= 2 * 86400000) {
+    $('trial-banner-text').textContent = 'Tu acceso termina en ' + (t.d > 0 ? `${t.d} ${t.d === 1 ? 'día' : 'días'} y ${t.h} h` : t.h > 0 ? `${t.h} h ${t.m} min` : `${t.m} min`) + '.';
+    banner.classList.toggle('is-danger', level === 'danger');
+    $('trial-banner-btn').classList.toggle('hidden', !isAdmin());   // los detalles y la exportación son del administrador
+    banner.classList.remove('hidden');
+  } else {
+    banner.classList.add('hidden');
+  }
+}
+
+function stopAccessClock() { if (accessClock) { clearInterval(accessClock); accessClock = null; } }
+function startAccessClock() {
+  if (demoMode || !accessState || accessClock) return;
+  renderAccess();
+  accessClock = setInterval(() => {
+    if (accessLocked) return stopAccessClock();
+    renderAccess();
+    const now = Date.now();
+    // Al llegar a cero, o cada 5 minutos, se consulta al servidor (también recoge cambios de duración).
+    if ((accessRemainingMs() <= 0 && now - accessLastCheck > 5000) || now - accessLastCheck > 300000) {
+      accessLastCheck = now;
+      fetchAccessStatus().then((st) => {
+        if (st && st.active === false && !accessLocked) enterLockedState();
+        else renderAccess();
+      });
+    }
+  }, 1000);
+}
+
+async function enterLockedState() {
+  accessLocked = true;
+  stopAccessClock();
+  try {
+    const { data: b } = await neon.from('businesses').select('*').eq('id', currentBusinessId).maybeSingle();
+    if (b) setBusiness(b);
+  } catch (e) { console.error(e); }
+  closeAllModals();
+  ['auth-screen', 'onboarding-screen', 'app-shell'].forEach((id) => $(id).classList.add('hidden'));
+  const since = accessState?.expires_at ? ` el ${longDate(accessState.expires_at, false)}` : '';
+  $('al-text').textContent = isAdmin()
+    ? `Tu periodo de prueba de AINova Management terminó${since}. Tus datos siguen guardados y puedes llevártelos.`
+    : `El acceso de este negocio a AINova Management terminó${since}. Pide al administrador que exporte los datos.`;
+  $('al-export').classList.toggle('hidden', !isAdmin());
+  $('access-locked').classList.remove('hidden');
+  document.title = 'Acceso terminado · AINova Management';
+  boot.hide();
+}
+
+// ---------- Exportar datos (Excel / CSV) ----------
+// Lectura por páginas. Una lista vacía puede ser una petición suelta sin identidad (la base responde «nada»
+// sin error), así que una tabla vacía se vuelve a leer una vez antes de darla por vacía.
+async function readAllRows(table) {
+  const PAGE = 1000;
+  const readPages = async () => {
+    const rows = [];
+    for (let from = 0; ; from += PAGE) {
+      const { data, error } = await neon.from(table).select('*').eq('business_id', currentBusinessId)
+        .order('created_at', { ascending: true }).range(from, from + PAGE - 1);
+      if (error) throw error;
+      rows.push(...(data || []));
+      if (!data || data.length < PAGE) break;
+    }
+    return rows;
+  };
+  let rows = await readPages();
+  if (!rows.length) { await new Promise((r) => setTimeout(r, 500)); rows = await readPages(); }
+  return rows;
+}
+
+async function exportMyData(kind, btn) {
+  if (!isAdmin()) return toast.err('Solo el administrador puede exportar los datos.');
+  await withBusy(btn, 'Preparando…', async () => {
+    const { sheets, errors, counts } = await buildExportSheets(readAllRows);
+    if (errors.length) {
+      // Un archivo a medias haría creer que está completo: se avisa y no se descarga.
+      return toast.err('No se pudo leer todo (' + errors.join(' · ') + '). Inténtalo de nuevo.');
+    }
+    const slug = (currentBusinessData?.name || 'negocio').normalize('NFD').replace(/[̀-ͯ]/g, '').replace(/[^a-z0-9]+/gi, '-').replace(/^-|-$/g, '').toLowerCase() || 'negocio';
+    const stamp = new Date().toISOString().slice(0, 10);
+    if (kind === 'xlsx') downloadBlob(buildXlsx(sheets), `${slug}-datos-${stamp}.xlsx`, XLSX_MIME);
+    else downloadBlob(buildZip(sheets.map((sh) => ({ name: `${sh.name}.csv`, data: toCsv(sh.rows) }))), `${slug}-datos-${stamp}.zip`, 'application/zip');
+    const resumen = Object.entries(counts).map(([k, n]) => `${k}: ${n}`).join(' · ');
+    $('al-export-note').textContent = `Descargado (${resumen}).`;
+    toast.ok('Datos exportados.');
+  });
+}
+document.querySelectorAll('.js-export-xlsx').forEach((b) => { b.onclick = () => exportMyData('xlsx', b); });
+document.querySelectorAll('.js-export-csv').forEach((b) => { b.onclick = () => exportMyData('csv', b); });
+
+$('trial-banner-btn').onclick = () => { showModuleSection('sec-settings'); openSettingsSubpage('settings-page-access'); };
+
+// Duración de la prueba (solo cuentas autorizadas; la base lo vuelve a comprobar)
+$('form-trial-days').onsubmit = async (e) => {
+  e.preventDefault();
+  const days = parseInt($('trial-days-input').value, 10);
+  if (!(days >= 1 && days <= 3650)) return toast.err('Escribe una duración entre 1 y 3650 días.');
+  await withBusy(e.currentTarget.querySelector('button[type=submit]'), 'Guardando…', async () => {
+    const { error } = await neon.rpc('set_trial_days', { p_days: days });
+    if (error) return toast.err('No se pudo cambiar la duración: ' + error.message);
+    await fetchAccessStatus();
+    renderAccess();
+    toast.ok(`Duración actualizada: ${days} ${days === 1 ? 'día' : 'días'} para todas las cuentas.`);
+  });
+};
 
 // Salir: el botón del menú lateral, el de Mi cuenta y el de la hoja "Más".
 // No se depende del aviso del cliente de autenticación (el real no siempre lo emite en la
