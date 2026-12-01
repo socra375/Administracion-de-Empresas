@@ -19,6 +19,16 @@ export const tourState = {
   clear(owner) { try { localStorage.removeItem(STATE_PREFIX + owner); } catch (e) { /* ignorar */ } }
 };
 
+// ---------- Tipo de negocio: ¿trabaja con citas? ----------
+// Quien trabaja con sistema de citas (salones, dentistas, spas, clínicas…) termina el recorrido y pasa a la versión
+// de AINova Management que incluye la agenda de citas. Se recuerda por usuario, solo en este dispositivo.
+const KIND_PREFIX = 'pyme_kind_v1_';
+export const kindState = {
+  /** { citas: boolean, redirected?: boolean } o null si aún no respondió */
+  read(owner) { try { const v = JSON.parse(localStorage.getItem(KIND_PREFIX + owner)); return v && typeof v.citas === 'boolean' ? v : null; } catch (e) { return null; } },
+  save(owner, data) { try { localStorage.setItem(KIND_PREFIX + owner, JSON.stringify({ ...data, at: Date.now() })); } catch (e) { /* sin almacenamiento: se vuelve a preguntar */ } }
+};
+
 const GROUPS = {
   panel: 'Panel principal', venta: 'Punto de venta', inventario: 'Inventario', clientes: 'Clientes',
   cobros: 'Cuentas por cobrar', reportes: 'Facturas y reportes', equipo: 'Equipo y permisos', ajustes: 'Configuración'
@@ -172,6 +182,30 @@ export function showWelcome({ resume = false, step = 0, total = 0, onStart, onRe
     if (act === 'explore') onExplore?.();
   });
   requestAnimationFrame(() => el.querySelector('[data-act=start]')?.focus({ preventScroll: true }));
+  return { close };
+}
+
+export function showBusinessKind({ onAnswer }) {
+  const el = overlay(`
+    <div class="tw-bg" aria-hidden="true"><i></i><i></i><i></i></div>
+    <div class="tw-card" role="dialog" aria-modal="true" aria-labelledby="tk-title">
+      <img class="tw-logo" src="assets/logo-horizontal.png" alt="AINova Management" width="168" height="69" style="--i:0">
+      <h1 id="tk-title" style="--i:1">Crea tu negocio</h1>
+      <p class="tw-text" style="--i:2">Una pregunta rápida para llevarte al lugar correcto: ¿tu negocio trabaja con <strong>sistema de citas</strong>? Por ejemplo, salones, dentistas, spas o clínicas.</p>
+      <div class="tw-actions" style="--i:3">
+        <button type="button" class="btn btn-primary btn-lg" data-act="yes">Sí, trabajo con citas</button>
+        <button type="button" class="btn btn-lg" data-act="no">No, vendo sin citas</button>
+      </div>
+      <p class="tw-text tk-note" style="--i:4">Si trabajas con citas, al terminar el recorrido te llevaremos a la versión de AINova Management que incluye la agenda de citas.</p>
+    </div>`, 'tour-welcome tour-kind');
+  const close = () => { el.classList.add('is-leaving'); setTimeout(() => el.remove(), reduced() ? 0 : 320); };
+  el.addEventListener('click', (e) => {
+    const act = e.target.closest('[data-act]')?.dataset.act;
+    if (!act) return;
+    close();
+    onAnswer?.(act === 'yes');
+  });
+  requestAnimationFrame(() => el.querySelector('[data-act=yes]')?.focus({ preventScroll: true }));
   return { close };
 }
 

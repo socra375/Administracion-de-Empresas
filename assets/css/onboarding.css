@@ -58,6 +58,7 @@ body.is-demo .sb-brand-text .demo-chip { margin-top: 2px; }
 .tw-chips { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; margin: 2px 0 6px; padding: 0; list-style: none; }
 .tw-chips li { display: inline-flex; align-items: center; gap: 6px; padding: 5px 12px; border-radius: var(--r-pill); background: var(--surface-2); color: var(--text-2); font-size: 13px; font-weight: 600; }
 .tw-chips .i { color: var(--primary); }
+.tk-note { font-size: 14px; margin: 18px 0 0; }
 .tw-actions { display: flex; flex-wrap: wrap; justify-content: center; gap: 12px; width: 100%; }
 .tw-actions .btn { flex: 1 1 200px; }
 .tw-restart { margin-top: -4px; }
