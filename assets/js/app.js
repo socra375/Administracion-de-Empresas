@@ -18,7 +18,7 @@ import {
 } from './ui.js';
 import { buildExportSheets, buildXlsx, buildZip, toCsv, downloadBlob, XLSX_MIME } from './export.js';
 import { createDemoBackend, DEMO_BUSINESS_ID, DEMO_USER_ID, DEMO_EMAIL } from './demo.js';
-import { createTour, showWelcome, showComplete, tourState } from './tour.js';
+import { createTour, showWelcome, showComplete, showBusinessKind, tourState, kindState } from './tour.js';
 import {
   applyBrand, moduleEnabled, generalFields, brandFields, regionalFields, moduleFields,
   readPrefs, wireBrandFields, wireCountry, CURRENCIES, MODULES
@@ -3033,7 +3033,27 @@ function handleGotoParam() {
 
 // ---------- Primera vez: bienvenida → tutorial → configuración ----------
 // Solo para quien es nuevo (negocio sin configurar). El estado se recuerda por usuario.
+// Versión de AINova Management con agenda de citas (salones, dentistas, spas…).
+const APPOINTMENTS_URL = 'https://ianova-management.vercel.app/?origen=ainova';
+
+// Quien dijo que trabaja con citas, al terminar el recorrido (o si lo omite) pasa a la versión con citas: una sola vez,
+// para no atraparlo aquí si vuelve a esta web a propósito. Devuelve true si lo está llevando.
+function goToAppointmentsIfNeeded(userId) {
+  const kind = kindState.read(userId);
+  if (!kind?.citas || kind.redirected) return false;
+  kindState.save(userId, { ...kind, redirected: true });
+  boot.show('Te llevamos a la versión con agenda de citas…', 'AINova Management para salones, dentistas y spas');
+  window.location.replace(APPOINTMENTS_URL);
+  return true;
+}
+
 function enterFirstRun(userId) {
+  // Primero, la pregunta de citas (una sola vez); luego el recorrido de siempre.
+  if (!kindState.read(userId)) {
+    boot.hide();
+    showBusinessKind({ onAnswer: (citas) => { kindState.save(userId, { citas }); enterFirstRun(userId); } });
+    return;
+  }
   const device = tourState.read('device');
   if (!tourState.read(userId) && device?.status === 'completed') tourState.save(userId, { status: 'completed' });
   const st = tourState.read(userId);
@@ -3049,9 +3069,9 @@ function enterFirstRun(userId) {
       resume, step: st?.step || 0, total: st?.total || 14,
       onStart: () => go(resume ? st.step : 0),
       onRestart: () => go(0),
-      onExplore: () => { tourState.save(userId, { status: 'skipped' }); showWizard(); }
+      onExplore: () => { tourState.save(userId, { status: 'skipped' }); if (!goToAppointmentsIfNeeded(userId)) showWizard(); }
     });
-  } else {
+  } else if (!goToAppointmentsIfNeeded(userId)) {
     showWizard();
   }
 }
